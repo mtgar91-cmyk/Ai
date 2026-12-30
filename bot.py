@@ -14,7 +14,7 @@ import telebot
 from telebot.types import InlineKeyboardButton as Button, InlineKeyboardMarkup
 
 # ============ املأ هذني فقط ============
-BOT_TOKEN = "8455892747:AAEHvAmvVTqAj9XfpsEzmnfqtJ4fH9Saz-Y"   # من BotFather، وخلي علامات التنصيص
+BOT_TOKEN = "8455892747:AAHFnduKeGrlGFQfcWiFRQAOLrkG30Mgvgk"   # من BotFather، وخلي علامات التنصيص
 OWNER_ID = 7323316462             # رقم معرفك (دز /id للبوت حتى تعرفه)
 # =======================================
 
