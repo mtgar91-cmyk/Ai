@@ -33,7 +33,9 @@ BASE_PROMPT = """أنت مساعد ذكي ومتعاون داخل بوت تيل�
 
 PROMPTS = {
     "chat": BASE_PROMPT,
-    "code": BASE_PROMPT + """
+    "code": BASE_PROMPT,
+}
+
 if os.path.exists("code_prompt.txt"):
     with open("code_prompt.txt", encoding="utf-8") as f:
         PROMPTS["code"] += "\n" + f.read()
