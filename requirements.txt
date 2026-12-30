@@ -1,2 +1,6 @@
 pyTelegramBotAPI>=4.14
 requests>=2.32
+opencv-python-headless
+diffusers
+transformers
+accelerate
