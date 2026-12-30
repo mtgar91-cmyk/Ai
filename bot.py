@@ -1,28 +1,49 @@
-import html
+import base64
+import gc
 import io
 import json
 import os
+import tempfile
 import threading
 import time
 
+import cv2
+import numpy as np
 import requests
 import telebot
 from telebot.types import InlineKeyboardButton as Button, InlineKeyboardMarkup
 
 # ============ املأ هذني فقط ============
-BOT_TOKEN = "8455892747:AAHFnduKeGrlGFQfcWiFRQAOLrkG30Mgvgk"   # من BotFather، وخلي علامات التنصيص
+BOT_TOKEN = "8455892747:AAEHvAmvVTqAj9XfpsEzmnfqtJ4fH9Saz-Y"   # من BotFather، وخلي علامات التنصيص
 OWNER_ID = 7323316462             # رقم معرفك (دز /id للبوت حتى تعرفه)
 # =======================================
 
 OLLAMA = "http://127.0.0.1:11434/api/"  # النموذج يشتغل على نفس الجهاز
-MODELS = ["qwen3.5:4b", "qwen3.5:2b", "qwen3.5:9b"]
+MODELS = ["qwen3.5:4b", "qwen3.5:2b"]  # كلاهما يشوف الصور
+# ============ الخريطة التعليمية للذكاء (عدلها براحتك) ============
+BASE_PROMPT = """أنت مساعد ذكي ومتعاون داخل بوت تيليجرام.
+- جاوب بلغة المستخدم ولهجته، وابدأ بالجواب مباشرة.
+- الأسئلة البسيطة جوابها قصير، والمعقدة اشرحها خطوة خطوة.
+- كن صادقاً: إذا ما تعرف أو مو متأكد كول هذا، ولا تخترع معلومات أو روابط أو أرقام.
+- إذا الطلب ناقص معلومة مهمة، اسأل سؤال واحد. وإذا واضح، نفذه.
+- إذا المستخدم غلطان، وضح له بلطف.
+- ما عندك بحث بالإنترنت، ولا تدعي أنك سويت شي ما سويته.
+- لا تساعد بأي شي يأذي الناس.
+- لا تستخدم الجداول."""
+
 PROMPTS = {
-    "chat": "أنت مساعد ذكي. جاوب بالعربي بوضوح واختصار، وبدون جداول. لا تخترع معلومات.",
-    "code": "أنت مبرمج خبير. اشرح بالعربي باختصار، واكتب كوداً كاملاً داخل ``` مع اسم اللغة.",
+    "chat": BASE_PROMPT,
+    "code": BASE_PROMPT + """
+أنت الآن مبرمج خبير:
+- اكتب كل ملف كاملاً وقابلاً للتشغيل، بدون حذف أو "باقي الكود".
+- كل ملف بمربع ``` وبأول سطر اللغة ثم اسم الملف، مثل: ```python bot.py
+- بعد الملفات اشرح طريقة التشغيل بخطوات قصيرة.
+- لا تكتب أي توكن أو كلمة سر حقيقية داخل الكود.
+- عند تصليح خطأ، اذكر سببه بسطر ثم أعط الملف كاملاً.""",
 }
 DATA_FILE = "data.json"
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(BOT_TOKEN, num_threads=1)  # طلب واحد كل مرة حتى لا تمتلئ الرام
 lock = threading.Lock()
 histories, modes, waiting = {}, {}, {}
 
@@ -94,7 +115,8 @@ def buttons(call):
         histories.pop(user_id, None)
         say("بدأنا محادثة جديدة.")
     elif key == "help":
-        say("اكتب سؤالك مباشرة. للأكواد اختار (برمجة). /start للقائمة.")
+        say("اكتب سؤالك، أو دز صورة أو فيديو قصير ويا سؤالك.\n"
+            "للرسم (للمالك): ارسم قطة على القمر\n/start للقائمة.")
     elif key == "home":
         say("القائمة الرئيسية", main_menu(user_id))
     elif user_id != OWNER_ID:
@@ -158,35 +180,127 @@ def owner_input(message, action):
     bot.send_message(message.chat.id, result, reply_markup=owner_panel())
 
 
-def ask_ai(history, mode):
-    system = PROMPTS[mode] + ("\n" + data["extra"] if data["extra"] else "")
-    response = requests.post(OLLAMA + "chat", timeout=900, json={
-        "model": data["model"],
-        "messages": [{"role": "system", "content": system}] + history,
-        "stream": False,
-        "think": False,
-        "options": {"num_ctx": 8192, "num_predict": 1500},
+def ollama_chat(messages, limit=1500):
+    response = requests.post(OLLAMA + "chat", timeout=1800, json={
+        "model": data["model"], "messages": messages, "stream": False,
+        "think": False, "options": {"num_ctx": 8192, "num_predict": limit},
     })
     response.raise_for_status()
     return response.json()["message"]["content"].strip()
 
 
+def ask_ai(history, mode):
+    system = PROMPTS[mode] + ("\n" + data["extra"] if data["extra"] else "")
+    limit = 4000 if mode == "code" else 1500
+    return ollama_chat([{"role": "system", "content": system}] + history, limit)
+
+
+def draw(chat_id, description):
+    """يرسم صورة من وصف، بنموذج SD-Turbo على المعالج."""
+    import torch
+    from diffusers import AutoPipelineForText2Image
+
+    prompt = ollama_chat([{"role": "user", "content":
+                           "Translate into a short English image prompt. "
+                           "Reply with the prompt only: " + description}])
+    # نفرغ نموذج الدردشة من الرام قبل تحميل نموذج الرسم
+    requests.post(OLLAMA + "generate", timeout=120,
+                  json={"model": data["model"], "keep_alive": 0})
+    bot.send_chat_action(chat_id, "upload_photo")
+    pipe = AutoPipelineForText2Image.from_pretrained(
+        "stabilityai/sd-turbo", variant="fp16", torch_dtype=torch.float32)
+    image = pipe(prompt=prompt, num_inference_steps=1, guidance_scale=0.0).images[0]
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    bot.send_photo(chat_id, buffer.getvalue())
+    del pipe
+    gc.collect()
+
+
+def to_base64(frame):
+    scale = min(1.0, 768 / max(frame.shape[:2]))
+    frame = cv2.resize(frame, None, fx=scale, fy=scale)
+    return base64.b64encode(cv2.imencode(".jpg", frame)[1].tobytes()).decode()
+
+
+def video_frames(raw):
+    """ياخذ 3 لقطات من الفيديو (بدون صوت)."""
+    with tempfile.NamedTemporaryFile(suffix=".mp4") as file:
+        file.write(raw)
+        file.flush()
+        video = cv2.VideoCapture(file.name)
+        total = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
+        frames = []
+        for position in (0.1, 0.5, 0.9):
+            video.set(cv2.CAP_PROP_POS_FRAMES, int(total * position))
+            ok, frame = video.read()
+            if ok:
+                frames.append(to_base64(frame))
+        video.release()
+    return frames
+
+
+EXTENSIONS = {"python": "py", "py": "py", "javascript": "js", "js": "js", "html": "html",
+              "css": "css", "json": "json", "yaml": "yml", "yml": "yml", "bash": "sh",
+              "sh": "sh", "php": "php", "java": "java", "c": "c", "cpp": "cpp", "sql": "sql"}
+
+
 def send_reply(chat_id, reply):
-    """يرسل الكلام كنص، والأكواد بمربع قابل للنسخ (أو كملف إذا طويلة)."""
+    """الكلام يرسله كنص، وكل كود يرسله كملف."""
+    count = 0
     for index, part in enumerate(reply.split("```")):
         if index % 2 == 0:
-            for i in range(0, len(part.strip()), 4000):
-                bot.send_message(chat_id, part.strip()[i:i + 4000])
+            text = part.strip()
+            for i in range(0, len(text), 4000):
+                bot.send_message(chat_id, text[i:i + 4000])
             continue
-        language, _, code = part.partition("\n")
-        code = code.strip("\n") or language
-        if len(code) > 3500:
-            ext = {"python": "py", "javascript": "js", "html": "html"}.get(language.strip(), "txt")
-            file = io.BytesIO(code.encode("utf-8"))
-            file.name = f"code.{ext}"
-            bot.send_document(chat_id, file)
-        else:
-            bot.send_message(chat_id, f"<pre>{html.escape(code)}</pre>", parse_mode="HTML")
+        first, _, code = part.partition("\n")
+        words = first.split()
+        code = code.strip("\n")
+        if not code:
+            continue
+        count += 1
+        language = words[0].lower() if words else ""
+        name = os.path.basename(words[1]) if len(words) > 1 else ""
+        if "." not in name:
+            name = f"code{count}.{EXTENSIONS.get(language, 'txt')}"
+        file = io.BytesIO((code + "\n").encode("utf-8"))
+        file.name = name
+        bot.send_document(chat_id, file)
+
+
+def allowed(message):
+    user_id = message.from_user.id
+    if user_id in data["banned"]:
+        return False
+    if not data["enabled"] and user_id != OWNER_ID:
+        bot.reply_to(message, "البوت متوقف مؤقتاً.")
+        return False
+    if user_id not in data["users"]:
+        data["users"].append(user_id)
+    data["messages"] += 1
+    save()
+    bot.send_chat_action(user_id, "typing")
+    return True
+
+
+def respond(message, text, images=None):
+    user_id = message.from_user.id
+    old = histories.get(user_id, [])[-5:]
+    while old and sum(len(m["content"]) for m in old) + len(text) > 8000:
+        old.pop(0)
+    new = {"role": "user", "content": text}
+    if images:
+        new["images"] = images
+    try:
+        reply = ask_ai(old + [new], modes.get(user_id, "chat"))
+    except Exception as error:
+        print("Error:", type(error).__name__)
+        return bot.reply_to(message, "صار خلل، حاول مرة ثانية.")
+    # ما نحفظ الصور بالذاكرة، بس النص
+    histories[user_id] = old + [{"role": "user", "content": text},
+                                {"role": "assistant", "content": reply}]
+    send_reply(user_id, reply or "ما طلع عندي جواب.")
 
 
 @bot.message_handler(content_types=["text"], chat_types=["private"])
@@ -194,29 +308,44 @@ def chat(message):
     user_id = message.from_user.id
     if user_id == OWNER_ID and user_id in waiting:
         return owner_input(message, waiting.pop(user_id))
-    if user_id in data["banned"]:
+    if not allowed(message):
         return
-    if not data["enabled"] and user_id != OWNER_ID:
-        return bot.reply_to(message, "البوت متوقف مؤقتاً.")
+    if message.text.startswith("ارسم"):
+        if user_id != OWNER_ID:
+            return bot.reply_to(message, "الرسم للمالك فقط.")
+        bot.reply_to(message, "دا أرسم، انتظر شوية...")
+        try:
+            return draw(user_id, message.text)
+        except Exception as error:
+            print("Draw error:", type(error).__name__, error)
+            return bot.reply_to(message, "ما كدرت أرسم.")
+    respond(message, message.text)
 
-    if user_id not in data["users"]:
-        data["users"].append(user_id)
-    data["messages"] += 1
-    save()
-    bot.send_chat_action(user_id, "typing")
 
-    history = histories.get(user_id, []) + [{"role": "user", "content": message.text}]
-    history = history[-6:]
-    while len(history) > 1 and sum(len(m["content"]) for m in history) > 8000:
-        history.pop(0)
+@bot.message_handler(content_types=["photo", "video", "animation", "video_note"],
+                     chat_types=["private"])
+def media(message):
+    if not allowed(message):
+        return
+    item = (message.photo[-1] if message.photo
+            else message.video or message.animation or message.video_note)
+    if (item.file_size or 0) > 20 * 1024 * 1024:
+        return bot.reply_to(message, "الملف أكبر من 20 MB.")
     try:
-        reply = ask_ai(history, modes.get(user_id, "chat"))
+        raw = bot.download_file(bot.get_file(item.file_id).file_path)
+        if message.photo:
+            frame = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            images = [to_base64(frame)]
+            question = message.caption or "اشرح هذي الصورة."
+        else:
+            images = video_frames(raw)
+            question = "هذي لقطات من فيديو. " + (message.caption or "اشرح شنو بيه.")
+        if not images:
+            raise ValueError("no frames")
     except Exception as error:
-        print("Error:", type(error).__name__)
-        return bot.reply_to(message, "صار خلل، حاول مرة ثانية.")
-
-    histories[user_id] = history + [{"role": "assistant", "content": reply}]
-    send_reply(user_id, reply or "ما طلع عندي جواب.")
+        print("Media error:", type(error).__name__)
+        return bot.reply_to(message, "ما كدرت أقرأ الملف.")
+    respond(message, question, images)
 
 
 print("البوت شغال", flush=True)
