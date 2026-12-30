@@ -34,13 +34,9 @@ BASE_PROMPT = """أنت مساعد ذكي ومتعاون داخل بوت تيل�
 PROMPTS = {
     "chat": BASE_PROMPT,
     "code": BASE_PROMPT + """
-أنت الآن مبرمج خبير:
-- اكتب كل ملف كاملاً وقابلاً للتشغيل، بدون حذف أو "باقي الكود".
-- كل ملف بمربع ``` وبأول سطر اللغة ثم اسم الملف، مثل: ```python bot.py
-- بعد الملفات اشرح طريقة التشغيل بخطوات قصيرة.
-- لا تكتب أي توكن أو كلمة سر حقيقية داخل الكود.
-- عند تصليح خطأ، اذكر سببه بسطر ثم أعط الملف كاملاً.""",
-}
+if os.path.exists("code_prompt.txt"):
+    with open("code_prompt.txt", encoding="utf-8") as f:
+        PROMPTS["code"] += "\n" + f.read()
 DATA_FILE = "data.json"
 
 bot = telebot.TeleBot(BOT_TOKEN, num_threads=1)  # طلب واحد كل مرة حتى لا تمتلئ الرام
